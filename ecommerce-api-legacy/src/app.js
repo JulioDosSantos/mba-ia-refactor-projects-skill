@@ -1,14 +1,46 @@
+'use strict';
+
 const express = require('express');
-const AppManager = require('./AppManager');
-const { config } = require('./utils');
 
-const app = express();
-app.use(express.json());
+const settings = require('./config/settings');
+const { initSchema } = require('./lib/db');
+const { CheckoutController } = require('./controllers/checkoutController');
+const ReportController = require('./controllers/reportController');
+const UserController = require('./controllers/userController');
+const buildCheckoutRoutes = require('./routes/checkoutRoutes');
+const buildReportRoutes = require('./routes/reportRoutes');
+const buildUserRoutes = require('./routes/userRoutes');
+const errorHandler = require('./middlewares/errorHandler');
 
-const manager = new AppManager();
-manager.initDb();
-manager.setupRoutes(app);
+async function createApp() {
+    await initSchema();
 
-app.listen(config.port, () => {
-    console.log(`Frankenstein LMS rodando na porta ${config.port}...`);
-});
+    const checkoutController = new CheckoutController();
+    const reportController = new ReportController();
+    const userController = new UserController();
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api', buildCheckoutRoutes(checkoutController));
+    app.use('/api', buildReportRoutes(reportController));
+    app.use('/api', buildUserRoutes(userController));
+    app.get('/health', (req, res) => res.json({ status: 'ok', env: settings.nodeEnv }));
+    app.use(errorHandler);
+
+    return app;
+}
+
+module.exports = { createApp };
+
+if (require.main === module) {
+    createApp()
+        .then((app) => {
+            app.listen(settings.port, () => {
+                console.log(`LMS API running on port ${settings.port} (${settings.nodeEnv})`);
+            });
+        })
+        .catch((err) => {
+            console.error('Failed to start app:', err);
+            process.exit(1);
+        });
+}

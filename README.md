@@ -124,21 +124,70 @@ src/
 
 ### 1. Análise Manual dos Projetos
 
-Antes de criar a skill, você deve entender os problemas que ela vai resolver.
+Antes de criar a skill, foi feita uma análise manual de cada projeto para entender quais padrões a skill precisaria detectar. Os achados abaixo serviram de **input** para o catálogo de anti-patterns.
 
-**Tarefas:**
+#### Projeto 1 — code-smells-project (Python/Flask)
 
-- Analisar o projeto `code-smells-project/` (Python/Flask — API de E-commerce)
-- Analisar o projeto `ecommerce-api-legacy/` (Node.js/Express — LMS API com fluxo de checkout)
-- Analisar o projeto `task-manager-api/` (Python/Flask — API de Task Manager)
+**Stack**: Python 3 + Flask 3.1.1 + flask-cors + SQLite (`loja.db`)
+**Arquitetura atual**: monolítica plana — 4 arquivos na raiz (`app.py`, `controllers.py`, `models.py`, `database.py`), totalizando ~800 linhas.
+**Domínio**: API de E-commerce (produtos, pedidos, usuários).
 
-Para cada projeto, identificar e documentar no mínimo 5 problemas, incluindo pelo menos:
+| # | Severidade | Anti-pattern | Localização | Por que é relevante |
+|---|------------|--------------|-------------|---------------------|
+| 1 | **CRITICAL** | Hardcoded Credentials | `app.py:7`, `controllers.py:289` | `SECRET_KEY = "minha-chave-super-secreta-123"` está versionado em texto puro. Pior: a chave também é **retornada no payload do `/health`** (linha 289), então qualquer cliente da API consegue lê-la. |
+| 2 | **CRITICAL** | SQL Injection | `models.py:28, 47-50, 58-60, 68, 92, 109-111, 127-128, 140, 148-150, 155, 158-160, 163-165, 174, 188, 192, 220, 224, 280, 289-297` | Praticamente **todas** as queries do projeto são montadas via concatenação de strings e f-strings com input de usuário. O endpoint `/login` (`models.py:109`) é o caso mais crítico — autenticação trivialmente burlável. |
+| 3 | **CRITICAL** | Endpoint de execução de SQL arbitrária | `app.py:59-78` | A rota `POST /admin/query` aceita qualquer SQL no body e executa. Sem auth. É um RCE de banco completo. |
+| 4 | **CRITICAL** | God Module | `controllers.py:1-293` e `models.py:1-315` | Um único `controllers.py` com 13 handlers para 4 domínios (produtos, usuários, pedidos, relatórios) e um único `models.py` com queries + regras de negócio + formatação. Impossível testar isoladamente. |
+| 5 | **HIGH** | Mutable Global State | `database.py:4` | `db_connection = None` global, mutado dentro de `get_db()`, com `check_same_thread=False`. Em ambientes multi-thread real, isso corrompe estado. |
+| 6 | **HIGH** | Senhas em texto puro | `models.py:109-111`, `database.py:76-78` | Senhas armazenadas e comparadas sem hash. `admin@loja.com / admin123` literalmente em SQL. |
+| 7 | **HIGH** | Business Logic em Controller | `models.py:235-273` (relatório de vendas com cálculo de desconto) e `controllers.py:42-55` (validações inline) | Cálculo de desconto e validações encadeadas vivem misturados com acesso a dados ou com handler HTTP, sem camada de service/controller distinta. |
+| 8 | **MEDIUM** | N+1 Query | `models.py:171-201` (`get_pedidos_usuario`) e `models.py:203-233` (`get_todos_pedidos`) | Para cada pedido, abre um cursor para itens; para cada item, abre outro cursor para o nome do produto. 1 + N + N×M queries onde 1 JOIN resolveria. |
+| 9 | **MEDIUM** | Missing Input Validation | `controllers.py:188-220` (`criar_pedido`) | Itens do pedido não são validados: `item["produto_id"]` e `item["quantidade"]` são lidos sem checar tipo, presença ou limite. |
+| 10 | **LOW** | Magic Numbers | `models.py:257-262` | Faixas de desconto (`> 10000`, `> 5000`, `> 1000`) e percentuais (`0.1`, `0.05`, `0.02`) hardcoded sem nome. |
+| 11 | **LOW** | Print como logging | `controllers.py:8, 11, 57, 106, 161, 179, 182, 208-210, 219, 248, 250` | Uso extensivo de `print(...)` para diagnóstico em vez de `logging`. Impossível controlar verbosity em produção. |
 
-- 1 de severidade CRITICAL ou HIGH
-- 2 de severidade MEDIUM
-- 2 de severidade LOW
+#### Projeto 2 — ecommerce-api-legacy (Node.js/Express)
 
-Documentar os achados na seção "Análise Manual" do seu `README.md`
+**Stack**: Node.js + Express 4.18 + sqlite3 (in-memory)
+**Arquitetura atual**: God Class — toda a aplicação em `src/AppManager.js` (~140 linhas), inicializado por um `app.js` minimalista.
+**Domínio**: LMS (Learning Management System) com fluxo de checkout — usuários, cursos, matrículas, pagamentos, auditoria.
+
+| # | Severidade | Anti-pattern | Localização | Por que é relevante |
+|---|------------|--------------|-------------|---------------------|
+| 1 | **CRITICAL** | Hardcoded Credentials de produção | `src/utils.js:1-7` | Chave do gateway de pagamento (`pk_live_...`), senha de DB de produção e SMTP user — todos em texto puro, exportados como `config`. Comentário "// produção" deixa claro que não é placeholder. |
+| 2 | **CRITICAL** | God Class | `src/AppManager.js:4-141` | Uma classe única instancia DB, cria schema, popula seeds, registra rotas, processa pagamento, calcula relatório financeiro e deleta usuários. Mistura connection pool, controller HTTP, payment gateway, e auditoria — tudo sem separação. |
+| 3 | **CRITICAL** | Senha fraca + crypto caseiro | `src/utils.js:17-23` (`badCrypto`) e `AppManager.js:68` | Função `badCrypto` faz "hash" concatenando substrings de base64 em loop de 10000 iterações e trunca para 10 chars — completamente reversível. Usada para hash de senha do usuário. |
+| 4 | **CRITICAL** | Callback Hell em transação financeira sem atomicidade | `AppManager.js:37-76` (`/api/checkout`) | Inserts em `users`, `enrollments`, `payments`, `audit_logs` aninhados em callbacks, sem transação. Falha no meio = banco em estado inconsistente (matrícula sem pagamento, ou vice-versa). |
+| 5 | **HIGH** | Mutable Global State | `src/utils.js:9-10` (`globalCache`, `totalRevenue`) | Cache e contador globais mutáveis em módulo importado por toda a app. Em cluster mode (pm2 / multi-worker) o estado fica inconsistente entre processos. |
+| 6 | **HIGH** | Callback Hell em relatório | `AppManager.js:80-129` (`/api/admin/financial-report`) | 4 níveis de callbacks aninhados; controle de fluxo via contadores `coursesPending`/`enrPending`. Frágil, difícil de seguir, sem error handling consistente. |
+| 7 | **HIGH** | Sem Error Handling Centralizado | toda a aplicação | Não há `app.use((err, req, res, next) => ...)`. Erros são tratados ad-hoc com `res.status(500).send("Erro DB")` em cada callback; muitos paths simplesmente não tratam. |
+| 8 | **HIGH** | Validação de pagamento por prefixo do cartão | `AppManager.js:46` | `let status = cc.startsWith("4") ? "PAID" : "DENIED"` — placeholder de "validação" que confunde lógica de negócio com mock de gateway. |
+| 9 | **MEDIUM** | Falta de Input Validation | `AppManager.js:29-35` | Aceita `req.body.usr/eml/c_id/cc` com `if (!u || !e || !cid || !cc)` apenas. Sem validação de email, força de senha, formato do cartão. |
+| 10 | **MEDIUM** | Inconsistência de naming | `AppManager.js:29-33` (`usr/eml/pwd/c_id`) vs `AppManager.js:50, 89, 102` (`userId/courseId/enrollment`) | Aliases curtos no contrato HTTP que não casam com nomes do banco — manutenção sofre. |
+| 11 | **MEDIUM** | Delete sem cascade / dados órfãos | `AppManager.js:131-137` | Deleta `users` mas deixa `enrollments` e `payments` órfãos. O próprio response admite o problema: "as matrículas e pagamentos ficaram sujos no banco". |
+| 12 | **LOW** | Magic numbers | `AppManager.js:46`, `utils.js:19, 22` | Loop de `10000` iterações no hash, `substring(0, 2)` e `substring(0, 10)` sem constante. |
+| 13 | **LOW** | Bad naming / console.log com dados sensíveis | `AppManager.js:45` | `console.log("Processando cartão ${cc} ...")` — número do cartão e chave do gateway em log de produção. |
+
+#### Projeto 3 — task-manager-api (Python/Flask)
+
+**Stack**: Python 3 + Flask + Flask-SQLAlchemy + flask-cors + SQLite
+**Arquitetura atual**: parcialmente organizada — pastas `models/`, `routes/`, `services/`, `utils/` existem, mas a divisão é incompleta (rotas têm regra de negócio, não há camada de controller, falta error handler central).
+**Domínio**: Task Manager (tasks, users, categories, reports).
+
+| # | Severidade | Anti-pattern | Localização | Por que é relevante |
+|---|------------|--------------|-------------|---------------------|
+| 1 | **CRITICAL** | Hardcoded Credentials | `app.py:13` e `services/notification_service.py:7-10` | `SECRET_KEY = 'super-secret-key-123'` no `app.py`; SMTP user `taskmanager@gmail.com` e senha `senha123` literais no `NotificationService`. |
+| 2 | **CRITICAL** | Hash de senha com MD5 | `models/user.py:27-32` | `set_password` e `check_password` usam `hashlib.md5`. MD5 é quebrado para hash de senha; sem salt, sem KDF (bcrypt/argon2). |
+| 3 | **HIGH** | Business Logic em Routes | `routes/task_routes.py:11-63` (`get_tasks`), `routes/report_routes.py:12-101` (`summary_report`), `routes/user_routes.py:42-90` (`create_user`) | Rotas com 50-90 linhas cada, fazendo cálculo de overdue, hidratação manual de relacionamentos, validação de email, cálculo de estatística — sem camada de controller/service. |
+| 4 | **HIGH** | API Deprecated — `datetime.utcnow()` | `models/task.py:15-16, 52`, `models/user.py:14`, `routes/task_routes.py:31, 72, 215, 285`, `routes/report_routes.py:35, 42-45, 71, 133`, `services/notification_service.py:35`, `utils/helpers.py:38` | `datetime.utcnow()` foi marcado como deprecated em Python 3.12+. Substituir por `datetime.now(timezone.utc)`. |
+| 5 | **HIGH** | Senha exposta na resposta JSON | `models/user.py:16-25` (`to_dict`) e `routes/user_routes.py:85-86` (POST /users) | `to_dict()` inclui o campo `password` (hash). O endpoint `POST /users` retorna esse dict no response — vaza o hash. |
+| 6 | **MEDIUM** | N+1 Query | `routes/task_routes.py:41-57` (loop de tasks busca user e category individualmente), `routes/user_routes.py:10-25` (`task_count` via `len(u.tasks)` força lazy load por user), `routes/report_routes.py:53-68` (tasks por user em loop) | Múltiplos pontos onde um JOIN/eager load resolveria, mas a rota faz query por item. |
+| 7 | **MEDIUM** | Code Duplication — cálculo de "overdue" | `models/task.py:50-60`, `routes/task_routes.py:30-39, 71-80, 170-180`, `routes/report_routes.py:34-43, 132-135` | A mesma lógica `if due_date and due_date < utcnow() and status not in ('done', 'cancelled')` aparece em 5 lugares. Já existe `Task.is_overdue()` no model — não é usado. |
+| 8 | **MEDIUM** | `to_dict` duplicado | `models/task.py:23-36` define `to_dict` mas `routes/task_routes.py:18-28` reimplementa o mesmo dict manualmente | Código duplicado que vai divergir. |
+| 9 | **MEDIUM** | Bare `except:` engole exceção | `routes/task_routes.py:62, 137, 204, 236`, `routes/user_routes.py:130, 149`, `routes/report_routes.py:186, 207, 222`, `utils/helpers.py:46, 49, 88` | `except:` sem tipo captura `KeyboardInterrupt`/`SystemExit` e mascara bugs. Sem error handler central. |
+| 10 | **LOW** | Magic Numbers / String literals duplicadas | Listas `['pending', 'in_progress', 'done', 'cancelled']` em `models/task.py:39`, `routes/task_routes.py:110, 177`, `routes/report_routes.py:36`, `utils/helpers.py:75, 110`. Faixas de prioridade `1-5` em vários lugares | Constantes existem em `utils/helpers.py:110-116` mas não são importadas/usadas pelas rotas. |
+| 11 | **LOW** | Bad Variable Naming | `routes/task_routes.py:16, 268, 283` (`t`), `routes/user_routes.py:14, 37, 161` (`u`, `t`), `routes/report_routes.py:33, 55, 119, 161` (`t`, `u`, `c`) | Variáveis de uma letra dentro de loops longos com regra de negócio dificultam leitura. |
+| 12 | **LOW** | Imports Not Used | `routes/task_routes.py:7` (`json, os, sys, time`), `routes/user_routes.py:6` (`hashlib, json`), `routes/report_routes.py:8` (`json`), `utils/helpers.py:3-7` (`os, sys, math, hashlib`), `app.py:7` (`os, sys, json`) | Imports legados que poluem o código e confundem o leitor. |
 
 > **Dica:** Não precisa encontrar todos os problemas — foque nos que têm maior impacto arquitetural. Use os projetos como insumo para entender quais padrões sua skill precisa detectar.
 
